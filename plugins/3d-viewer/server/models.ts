@@ -6,7 +6,7 @@ import { formatForPath, sniffMismatch } from "../shared/formats";
 import { CHUNK_BYTES, MAX_CAD_FILE_BYTES, MAX_MESH_FILE_BYTES } from "../shared/limits";
 import { encodeMeshBundle, type BundleMesh } from "../shared/mesh-bundle";
 import type { listModelsRpc, modelChunkRpc, openModelRpc } from "../shared/rpc";
-import { listModels, readModelFile, readSibling, workspaceRoot } from "./files";
+import { isHostAbsolute, listModels, readModelFile, readSibling, workspaceRoot } from "./files";
 import { assertSelfContainedGlb, inlineGltfResources } from "./gltf";
 import { tessellate } from "./occt";
 
@@ -57,7 +57,12 @@ export async function handleOpen(
 ): Promise<RpcOutput<typeof openModelRpc>> {
   const info = formatForPath(path);
   if (!info) throw new Error(`${basename(path)} is not a supported 3D format.`);
-  const root = await workspaceRoot(paseo, workspaceId);
+  // Absolute host paths (file panels) may name a file outside every workspace, so the
+  // root is best-effort there: it only keeps the reported path workspace-relative when
+  // the file really is inside one. Relative paths always need a root.
+  const root = isHostAbsolute(path)
+    ? await workspaceRoot(paseo, workspaceId).catch(() => null)
+    : await workspaceRoot(paseo, workspaceId);
   const limit = info.kind === "cad" ? MAX_CAD_FILE_BYTES : MAX_MESH_FILE_BYTES;
   const file = await readModelFile(root, path, (size) => {
     if (size > limit) {

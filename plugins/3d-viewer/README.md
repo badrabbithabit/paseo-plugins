@@ -109,7 +109,8 @@ three.js engine is required lazily from there, so native clients never evaluate 
 client (app)                                   daemon (plugin subprocess)
 ────────────                                   ──────────────────────────
 models.list ─────────────────────────────────► scan workspace dir (limits: 5000 dirs, 2000 files)
-model.open {workspaceId, path} ──────────────► resolve inside workspace (symlinks resolved first),
+model.open {workspaceId, path} ──────────────► resolve the path (relative: inside the workspace,
+                                                 symlinks first; absolute host paths: anywhere),
                                                  size limit, sniff header,
                                                  STEP/IGES/BREP → OpenCascade → mesh bundle,
                                                  .gltf → inline sibling .bin/images as data URIs,
@@ -121,8 +122,10 @@ the slices on into the HtmlFrame page in acked 512 KiB sub-chunks.
 ```
 
 - Files are read on the daemon. The workspace root comes from the Paseo SDK
-  (`workspaces.list`). Paths outside it, including through symlinks, are refused. Only the
-  extensions above can be opened.
+  (`workspaces.list`). Relative paths outside it, including through symlinks, are refused;
+  absolute host paths — from the file panel, or typed into `/view3d` — may open a supported
+  file anywhere on the host, and its siblings stay beside it. Only the extensions above
+  can be opened.
 - Payloads move in 3 MiB chunks, about 4 MiB as base64, so no single RPC message is
   large. Limits: mesh files up to 256 MiB, CAD files up to 64 MiB. OpenCascade's memory
   use grows quickly beyond that.
@@ -205,8 +208,7 @@ Fixtures and their expected sizes are listed in
   can still take a long time. Moving tessellation to a worker thread would fix it.
 - Workspace panels take no parameters. The file that `/view3d` chooses is
   kept in app memory, so a restored tab starts at the file list.
-- The mobile viewer has been verified on Paseo 0.23.0 on iOS; Android has not been tested
-  on device yet (the protocol and bundle are covered by `test/frame.test.ts` and
-  `test/frame-html.test.ts`).
+- The mobile viewer has not been run against a real iOS/Android device; its protocol and
+  bundle are covered by unit tests (`test/frame.test.ts`, `test/frame-html.test.ts`).
 - The STEP and STL fixtures were rendered in headless Chromium using the same engine
   bundle. They have not been rendered inside the Paseo app.

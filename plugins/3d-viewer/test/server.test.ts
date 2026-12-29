@@ -1,6 +1,6 @@
-import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { decodeMeshBundle, encodeMeshBundle } from "../shared/mesh-bundle";
@@ -15,9 +15,23 @@ const input = (path: string, includePayload?: boolean) =>
 
 const fixtures = join(__dirname, "fixtures");
 let workspace: string;
-let outside: string;
 let context: PluginHandlerContext;
-let canSymlink = true;
+/** A directory beside the workspace: home for the outside-workspace open tests. */
+let outside: string;
+
+// Windows without developer mode cannot create symlinks (EPERM), and mkfifo is not a
+// Windows tool. Tests needing either are skipped there and run in full elsewhere.
+const canSymlink = (() => {
+  const directory = mkdtempSync(join(tmpdir(), "viewer-3d-symlink-"));
+  try {
+    symlinkSync(directory, join(directory, "probe"));
+    return true;
+  } catch {
+    return false;
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+})();
 const hasMkfifo = process.platform !== "win32";
 
 beforeAll(() => {
@@ -26,14 +40,10 @@ beforeAll(() => {
   // Things the list must skip and the reader must refuse.
   cpSync(join(fixtures, "cube.obj"), join(workspace, "node_modules", "pkg", "cube.obj"), { recursive: true });
   cpSync(join(fixtures, "cube.obj"), join(workspace, ".hidden", "cube.obj"), { recursive: true });
-  outside = mkdtempSync(join(tmpdir(), "viewer-3d-outside-"));
-  writeFileSync(join(outside, "secret.stl"), "solid x\nendsolid x\n");
-  try {
-    symlinkSync(join(outside, "secret.stl"), join(workspace, "escape.stl"));
-  } catch {
-    // Windows without Developer Mode or elevation throws EPERM on symlink creation.
-    canSymlink = false;
-  }
+  const outsideDirectory = mkdtempSync(join(tmpdir(), "viewer-3d-outside-"));
+  outside = outsideDirectory;
+  writeFileSync(join(outsideDirectory, "secret.stl"), "solid x\nendsolid x\n");
+  if (canSymlink) symlinkSync(join(outsideDirectory, "secret.stl"), join(workspace, "escape.stl"));
   context = {
     paseo: {
       workspaces: {
@@ -46,10 +56,7 @@ beforeAll(() => {
   } as unknown as PluginHandlerContext;
 });
 
-afterAll(() => {
-  rmSync(workspace, { recursive: true, force: true });
-  rmSync(outside, { recursive: true, force: true });
-});
+afterAll(() => rmSync(workspace, { recursive: true, force: true }));
 
 async function payload(open: Awaited<ReturnType<typeof handleOpen>>): Promise<Uint8Array> {
   const parts: Buffer[] = [];
@@ -99,12 +106,55 @@ describe("model.open", () => {
     expect(json.buffers[0].uri).toMatch(/^data:application\/octet-stream;base64,/);
   });
 
-  it("refuses paths and symlinks that leave the workspace", async () => {
+  it("refuses relative paths and symlinks that leave the workspace", async () => {
     await expect(handleOpen(input("../x.stl"), context)).rejects.toThrow(/outside/);
-    await expect(handleOpen(input("/etc/x.stl"), context)).rejects.toThrow(/outside/);
     if (canSymlink) {
       await expect(handleOpen(input("escape.stl"), context)).rejects.toThrow(/outside/);
     }
+  });
+
+  it.skipIf(process.platform !== "win32")(
+    "keeps drive-less paths relative on Windows instead of resolving them against the process drive",
+    async () => {
+      await expect(handleOpen(input("/models/cube.obj"), context)).rejects.toThrow(/outside/);
+    },
+  );
+
+  it("reports a missing absolute path outside the workspace as not found", async () => {
+    // Absolute host paths may name a file anywhere (see the tests below); a nonexistent
+    // one is simply missing, on every platform.
+    await expect(handleOpen(input(join(tmpdir(), "viewer-3d-no-such-file.stl")), context)).rejects.toThrow(/not found/);
+  });
+
+  it("opens a supported file outside the workspace when named by absolute path", async () => {
+    const cube = readFileSync(join(fixtures, "test_adapter.stl"));
+    const target = join(outside, "outside-adapter.stl");
+    writeFileSync(target, cube);
+    const open = await handleOpen(input(target), context);
+    expect(open.name).toBe("outside-adapter.stl");
+    expect(open.path).toBe(realpathSync(target).split(sep).join("/"));
+    expect(await payload(open)).toEqual(new Uint8Array(cube));
+  });
+
+  it("still refuses unsupported files outside the workspace", async () => {
+    const target = join(outside, "notes.txt");
+    writeFileSync(target, "not a model");
+    await expect(handleOpen(input(target), context)).rejects.toThrow(/not a supported/);
+  });
+
+  it("loads glTF siblings beside an outside-workspace model but refuses traversal", async () => {
+    const gltf = (uris: string[]) =>
+      JSON.stringify({ asset: { version: "2.0" }, buffers: uris.map((uri) => ({ uri, byteLength: 4 })) });
+    const scenePath = join(outside, "scene.gltf");
+    writeFileSync(scenePath, gltf(["data.bin"]));
+    writeFileSync(join(outside, "data.bin"), Buffer.alloc(4));
+    const open = await handleOpen(input(scenePath), context);
+    const json = JSON.parse(Buffer.from(await payload(open)).toString());
+    expect(json.buffers[0].uri).toMatch(/^data:application\/octet-stream;base64,/);
+
+    // A sibling may not leave the model's own directory, inside or outside a workspace.
+    writeFileSync(join(outside, "sneaky.gltf"), gltf(["../secret.bin"]));
+    await expect(handleOpen(input(join(outside, "sneaky.gltf")), context)).rejects.toThrow(/outside/);
   });
 
   it("refuses unsupported, missing and mislabelled files", async () => {
@@ -121,11 +171,7 @@ describe("model.open", () => {
     expect(open.dimensions!.x).toBeCloseTo(40, 3);
   });
 
-  it("accepts absolute paths that reach the workspace through a symlinked parent", async (ctx) => {
-    if (!canSymlink) {
-      ctx.skip();
-      return;
-    }
+  it("accepts absolute paths that reach the workspace through a symlinked parent", async (ctx) => { if (!canSymlink) { ctx.skip(); return; }
     const alias = join(mkdtempSync(join(tmpdir(), "viewer-3d-alias-")), "ws");
     symlinkSync(workspace, alias);
     const open = await handleOpen(input(join(alias, "models/cube.obj")), context);

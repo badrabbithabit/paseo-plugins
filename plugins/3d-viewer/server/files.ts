@@ -38,18 +38,35 @@ function contains(root: string, target: string): boolean {
 }
 
 /**
- * Resolves a workspace-relative (or absolute) path to a real path inside the workspace,
- * following symlinks first so a link cannot escape the root.
+ * True when `path` names a location on the host outright: a Windows drive-letter or UNC
+ * path, or (on POSIX) any absolute path. On Windows `isAbsolute("/foo")` is true but
+ * resolve() would prepend the process drive, turning a POSIX-style path into C:\foo, so
+ * drive-less "/..." is only absolute on POSIX; anywhere else it stays a relative path
+ * and the containment checks apply.
  */
-export async function resolveInside(root: string, path: string): Promise<string> {
-  const absolute = isAbsolute(path);
-  const lexical = absolute ? resolve(path) : resolve(root, path);
-  // Absolute paths (file panels) may name the workspace through a symlinked parent, so
-  // only the realpath check below decides for them.
-  if (!absolute && !contains(root, lexical)) throw new Error("The file is outside this workspace.");
+export function isHostAbsolute(path: string): boolean {
+  if (process.platform !== "win32") return isAbsolute(path);
+  return /^[a-zA-Z]:[\\/]/.test(path) || /^\\\\[^\\]/.test(path);
+}
+
+/**
+ * Resolves the path a model was opened with. Relative paths (the model list, /view3d,
+ * panel targets inside the workspace) must stay inside `root`, following symlinks first
+ * so a link cannot escape. Absolute host paths (file panels, explicit /view3d C:\...) may
+ * name a location anywhere on the host: they are resolved and checked for existence only,
+ * and the format and size checks in readModelFile still decide what may be opened.
+ */
+export async function resolveInside(root: string | null, path: string): Promise<string> {
+  if (isHostAbsolute(path)) {
+    return realpath(resolve(path)).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") throw new Error(`File not found: ${path}`);
+      throw error;
+    });
+  }
+  if (!root) throw new Error("This workspace has no directory on the daemon host.");
+  const lexical = resolve(root, path);
+  if (!contains(root, lexical)) throw new Error("The file is outside this workspace.");
   const real = await realpath(lexical).catch((error: NodeJS.ErrnoException) => {
-    // Do not reveal whether paths outside the workspace exist.
-    if (!contains(root, lexical)) throw new Error("The file is outside this workspace.");
     if (error.code === "ENOENT" || error.code === "ENOTDIR") throw new Error(`File not found: ${path}`);
     throw error;
   });
@@ -89,16 +106,25 @@ async function readRegularFile(resolved: string, checkSize: (size: number) => vo
   }
 }
 
-/** Reads a supported model file inside the workspace; `checkSize` throws when too large. */
-export async function readModelFile(root: string, path: string, checkSize: (size: number) => void): Promise<ReadModel> {
+/**
+ * Reads a supported model file; `checkSize` throws when too large. `root` may be null
+ * (an absolute host path outside every workspace); the reported `relativePath` is then
+ * the file's own absolute path.
+ */
+export async function readModelFile(
+  root: string | null,
+  path: string,
+  checkSize: (size: number) => void,
+): Promise<ReadModel> {
   const resolved = await resolveInside(root, path);
   if (!formatForPath(resolved)) throw new Error("This file type is not a supported 3D format.");
   const { bytes, modifiedMs } = await readRegularFile(resolved, checkSize);
-  return { path: resolved, relativePath: toPosix(relative(root, resolved)), bytes, modifiedMs };
+  const relativePath = root && contains(root, resolved) ? toPosix(relative(root, resolved)) : toPosix(resolved);
+  return { path: resolved, relativePath, bytes, modifiedMs };
 }
 
-/** Reads a file a glTF references, constrained to the workspace like the model itself. */
-export async function readSibling(root: string, modelPath: string, uri: string, maxBytes: number): Promise<Uint8Array> {
+/** Reads a file a glTF references, constrained like the model itself. */
+export async function readSibling(root: string | null, modelPath: string, uri: string, maxBytes: number): Promise<Uint8Array> {
   let decoded: string;
   try {
     decoded = decodeURIComponent(uri);
@@ -108,7 +134,12 @@ export async function readSibling(root: string, modelPath: string, uri: string, 
   if (isAbsolute(decoded) || /^[a-z][a-z0-9+.-]*:/i.test(decoded)) {
     throw new Error(`glTF resource ${uri} is not a relative path.`);
   }
-  const resolved = await resolveInside(root, join(dirname(modelPath), decoded));
+  // Siblings stay beside their model: the workspace root when the model lives inside it,
+  // otherwise the model's own directory. The joined path is re-expressed relative to that
+  // base, so a "../" URI cannot leave it even for a model outside the workspace.
+  const base = root && contains(root, modelPath) ? root : dirname(modelPath);
+  const joined = join(dirname(modelPath), decoded);
+  const resolved = await resolveInside(base, relative(base, joined));
   const { bytes } = await readRegularFile(resolved, (size) => {
     if (size > maxBytes) throw new Error("This glTF file and its resources exceed the viewer's size limit.");
   });
